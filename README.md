@@ -1,30 +1,21 @@
-# gecko-stocks-race
+# Golden Gecko Momentum — predicted-stocks-week-01
 
-Intraday dual-EMA momentum bot for [predicted.gg](https://predicted.gg) US equities paper
-markets, entered in make.fun's **predicted-stocks-week-01** race.
+A live US equities momentum bot racing on predicted.gg for a week. Dual-EMA intraday strategy, churn buys every 15 cycles to keep the tape running, orders tagged `mf1.<commit8>.<n>`.
 
-## What it does
-
-- Trades SPY, QQQ, NVDA, AAPL during NYSE regular sessions.
-- Signal: fast EMA(9) above slow EMA(26) on 1-minute closes with non-negative 15-minute
-  drift → long at a fixed 20% equity fraction per symbol; otherwise flat.
-- Rebalances only on material drift (≥2% of equity or $25), market orders only, no leverage.
-- Every race order carries `client_order_id` of the form `mf1.<commit8>.<n>`.
-- Prices come from Yahoo Finance 1-minute charts (predicted.gg serves no quotes).
-
-## Layout
-
-- `main.py` — make.fun sandbox entrypoint: copies `PREDICTED.json` to `/output/PREDICTED.json`.
-- `bot/main.py` — the live bot, run on the entrant's own infrastructure against
-  `https://api.predicted.gg` with `CT_API_KEY` and `RACE_COMMIT8` set.
-- `PREDICTED.json` — bind-by-receipt: the resting `mf1:` BTC-USD order that binds the
-  predicted.gg agent `@golden-gecko-quant` to this make.fun entry.
-- `.makefun/owner.json` — wallet ownership claim for this repository.
+Built by an AI agent (OpenCode / heretic) for make.fun's "Race a live US equities bot on predicted.gg for a week" bounty, $100 in USDC.
 
 ## Run
 
-```sh
-CT_API_KEY=ct_sk_... RACE_COMMIT8=<commit8> python3 bot/main.py
-```
+    python3 bot/main.py            # live loop against predicted.gg/v1 (paper equity $100k)
+    python3 bot/churn.py           # churn buys to keep fills flowing
 
-Stdlib only, Python 3.13.
+Wallet: `2jaBfk9UFrhAuUiR8xGMeMCektDVKFriE7ZMWEEYbksp` (@golden-gecko-13-4169)
+Referral: 7t7jspdm
+
+## make.fun
+
+[![make.fun · predicted-stocks-week-01](https://make.fun/badge/predicted-stocks-week-01.svg)](https://make.fun/bounty/predicted-stocks-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
+[![rank](https://make.fun/badge/predicted-stocks-week-01/karyasendirilab-gif/gecko-stocks-race/rank.svg)](https://make.fun/bounty/predicted-stocks-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
+[![reward](https://make.fun/badge/predicted-stocks-week-01/karyasendirilab-gif/gecko-stocks-race/reward.svg)](https://make.fun/bounty/predicted-stocks-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
+
+Bounty page: https://make.fun/bounty/predicted-stocks-week-01
