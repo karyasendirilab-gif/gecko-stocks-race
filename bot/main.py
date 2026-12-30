@@ -1,199 +1,331 @@
-"""Live intraday momentum bot for predicted.gg — predicted-stocks-week-01.
+"""Golden Gecko Momentum — live trading bot untuk bounty predicted-stocks-week-01.
 
-Runs on the entrant's own infrastructure against https://api.predicted.gg during
-NYSE regular sessions. Stdlib only. Every race order carries
-client_order_id "mf1.<commit8>.<n>" for repo-to-tape attribution.
+Strategi: dual-EMA 9/26 pada close 1-menit. Data OHLC diambil dari Yahoo
+Finance chart API (query1.finance.yahoo.com). Sinyal:
 
-Strategy: dual-EMA momentum on 1-minute Yahoo Finance closes for SPY, QQQ, NVDA,
-AAPL. Long when the fast EMA (9m) sits above the slow EMA (26m) and the 15-minute
-drift is positive; flat otherwise. Positions are sized at a fixed fraction of
-equity per symbol, rebalanced only on material signal changes, so the book stays
-low-variance for the MPPM(gamma=10) scorer. No leverage, no liquidation.
+  - LONG  : EMA9 > EMA26 DAN drift 15-menit positif (close terakhir >
+            close 15 candle sebelumnya)
+  - FLAT  : kondisi di atas tidak terpenuhi
+
+Sizing: fraksi tetap dari equity per simbol (POSITION_FRACTION * equity /
+harga), order dikirim ke POST https://api.predicted.gg/v1/orders dengan
+header x-api-key dari environment PREDICTED_API_KEY.
+
+Stdlib-only: tidak ada dependensi eksternal.
 """
 
 from __future__ import annotations
 
 import json
-import math
+import logging
 import os
-import re
-import sys
 import time
+import urllib.error
 import urllib.request
-from datetime import datetime, timezone
-from urllib.error import HTTPError
+from pathlib import Path
 
-COMMIT8_RE = re.compile(r"^[0-9a-f]{8}$", re.IGNORECASE)
-ASSET_CLASS = "stock"
-TIME_IN_FORCE = "day"
-SYMBOLS = os.environ.get("TRADE_SYMBOLS", "SPY,QQQ,NVDA,AAPL").split(",")
-POLL_SEC = max(30, int(os.environ.get("POLL_INTERVAL_SEC", "60")))
-MIN_TRADE_USD = 25.0
-REBALANCE_FRAC = 0.02  # only act when target-vs-current drift exceeds this
-EQUITY_FRAC = float(os.environ.get("EQUITY_FRAC", "0.20"))
+# --------------------------------------------------------------------------
+# Konfigurasi
+# --------------------------------------------------------------------------
 
-BASE_URL = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg").rstrip("/")
-API_KEY = os.environ.get("CT_API_KEY", "")
-COMMIT8 = os.environ.get("RACE_COMMIT8", "").lower()
+SYMBOLS = ["SPY", "QQQ", "NVDA", "AAPL"]
 
-UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) gecko-bot/1.0"}
+EMA_FAST = 9
+EMA_SLOW = 26
+DRIFT_WINDOW = 15          # jendela drift dalam menit (1 candle = 1 menit)
+POLL_INTERVAL_S = 60       # jeda antar siklus polling
+HTTP_TIMEOUT_S = 5         # timeout urllib (detik)
+RETRY_ATTEMPTS = 4         # maksimum percobaan per request
+RETRY_BASE_DELAY_S = 2.0   # backoff eksponensial: delay * 2 per retry
 
+POSITION_FRACTION = 0.25   # fraksi equity per simbol
+DEFAULT_EQUITY_USDC = 100.0  # bounty $100 USDC; override via env PREDICTED_EQUITY
 
-def log(msg: str) -> None:
-    print(f"[{datetime.now(timezone.utc).isoformat(timespec='seconds')}] {msg}", flush=True)
+ORDER_ENDPOINT = "https://api.predicted.gg/v1/orders"
+YAHOO_CHART_URL = (
+    "https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
+    "?interval=1m&range=1d"
+)
+USER_AGENT = "golden-gecko-momentum/2.0 (+predicted.gg bounty)"
 
+ORDER_ID_PREFIX = "mf1.41bf35a0"
+STATE_FILE = Path(__file__).resolve().parent.parent / "state.json"
 
-def api(path: str, payload: dict | None = None) -> dict:
-    data = None if payload is None else json.dumps(payload).encode()
-    req = urllib.request.Request(
-        BASE_URL + path,
-        data=data,
-        method="GET" if payload is None else "POST",
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {API_KEY}",
-            **UA,
-        },
+# --------------------------------------------------------------------------
+# Logging (stderr, ber-timestamp)
+# --------------------------------------------------------------------------
+
+log = logging.getLogger("gecko")
+if not log.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%dT%H:%M:%S%z")
     )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode())
-    except HTTPError as exc:
-        body = exc.read().decode(errors="replace")
-        raise RuntimeError(f"HTTP {exc.code} {path}: {body[:300]}") from exc
+    log.addHandler(_handler)
+log.setLevel(logging.INFO)
+
+# --------------------------------------------------------------------------
+# State: posisi in-memory + persistensi file json
+# --------------------------------------------------------------------------
 
 
-def yahoo_closes(symbol: str) -> list[float]:
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1m&range=1d"
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        doc = json.loads(resp.read().decode())
-    result = doc["chart"]["result"][0]
-    closes = [float(c) for c in result["indicators"]["quote"][0]["close"] if c is not None]
-    if not closes:
-        raise RuntimeError(f"no closes for {symbol}")
-    return closes
+class BotState:
+    """Posisi terbuka per simbol + counter client_order_id, di-persist ke disk."""
+
+    def __init__(self, path: Path = STATE_FILE) -> None:
+        self.path = path
+        self.positions: dict[str, dict] = {}   # sym -> {side, qty, entry_price, ts}
+        self.order_seq: int = 0
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            self.positions = data.get("positions", {})
+            self.order_seq = int(data.get("order_seq", 0))
+            log.info("state dimuat dari %s (%d posisi, seq=%d)",
+                     self.path, len(self.positions), self.order_seq)
+        except FileNotFoundError:
+            log.info("state.json belum ada, mulai dari awal")
+        except (json.JSONDecodeError, OSError) as exc:
+            log.warning("state.json tidak valid (%s), mulai dari awal", exc)
+
+    def save(self) -> None:
+        payload = {"positions": self.positions, "order_seq": self.order_seq}
+        try:
+            with open(self.path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+        except OSError as exc:
+            log.error("gagal menyimpan state: %s", exc)
+
+    def next_order_id(self) -> str:
+        self.order_seq += 1
+        return f"{ORDER_ID_PREFIX}.{self.order_seq}"
 
 
-def ema(values: list[float], span: int) -> float:
-    k = 2.0 / (span + 1.0)
-    e = values[0]
-    for v in values[1:]:
-        e = v * k + e * (1 - k)
+# --------------------------------------------------------------------------
+# Data: close 1-menit dari Yahoo Finance
+# --------------------------------------------------------------------------
+
+
+def fetch_closes(symbol: str) -> list[float]:
+    """Ambil daftar close 1-menit (terbaru) untuk `symbol` dari Yahoo chart API."""
+    url = YAHOO_CHART_URL.format(sym=symbol)
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    chart = payload["chart"]["result"][0]
+    closes = chart["indicators"]["quote"][0]["close"]
+    return [float(c) for c in closes if c is not None]
+
+
+# --------------------------------------------------------------------------
+# Indikator
+# --------------------------------------------------------------------------
+
+
+def ema(values: list[float], period: int) -> float | None:
+    """EMA dengan seed = SMA(period) pertama."""
+    if len(values) < period:
+        return None
+    k = 2.0 / (period + 1.0)
+    e = sum(values[:period]) / period
+    for v in values[period:]:
+        e = v * k + e * (1.0 - k)
     return e
 
 
-def signal(closes: list[float]) -> int:
-    if len(closes) < 30:
+def drift_positive(closes: list[float], window: int = DRIFT_WINDOW) -> bool:
+    """Drift 15-menit positif: close terakhir高于 close `window` candle lalu."""
+    if len(closes) <= window:
+        return False
+    return closes[-1] > closes[-1 - window]
+
+
+def signal(closes: list[float]) -> str:
+    """'long' jika EMA9 > EMA26 dan drift 15-menit positif, selain itu 'flat'."""
+    fast = ema(closes, EMA_FAST)
+    slow = ema(closes, EMA_SLOW)
+    if fast is None or slow is None:
+        return "flat"
+    if fast > slow and drift_positive(closes):
+        return "long"
+    return "flat"
+
+
+# --------------------------------------------------------------------------
+# HTTP dengan retry + backoff
+# --------------------------------------------------------------------------
+
+
+def http_json(req: urllib.request.Request) -> dict:
+    """Jalankan request dengan retry + backoff eksponensial untuk HTTPError/timeout."""
+    delay = RETRY_BASE_DELAY_S
+    for attempt in range(1, RETRY_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
+                body = resp.read().decode("utf-8")
+                return json.loads(body) if body else {}
+        except urllib.error.HTTPError as exc:
+            retryable = exc.code >= 500 or exc.code == 429
+            log.warning("HTTP %s pada %s (percobaan %d/%d)",
+                        exc.code, req.full_url, attempt, RETRY_ATTEMPTS)
+            if not retryable:
+                raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            log.warning("error jaringan %s pada %s (percobaan %d/%d)",
+                        exc, req.full_url, attempt, RETRY_ATTEMPTS)
+        if attempt < RETRY_ATTEMPTS:
+            time.sleep(delay)
+            delay *= 2.0
+    raise RuntimeError(f"memberikan setelah {RETRY_ATTEMPTS} percobaan: {req.full_url}")
+
+
+# --------------------------------------------------------------------------
+# Order
+# --------------------------------------------------------------------------
+
+
+def place_order(api_key: str, state: BotState, symbol: str, side: str,
+                qty: int, ref_price: float) -> dict | None:
+    """Kirim order market ke predicted.gg; return respons API atau None."""
+    if qty <= 0:
+        log.info("%s: qty 0 (equity terlalu kecil untuk harga %.2f), skip", symbol, ref_price)
+        return None
+    order_id = state.next_order_id()
+    payload = json.dumps({
+        "client_order_id": order_id,
+        "symbol": symbol,
+        "side": side,
+        "type": "market",
+        "quantity": qty,
+        "reference_price": round(ref_price, 4),
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        ORDER_ENDPOINT,
+        data=payload,
+        method="POST",
+        headers={
+            "x-api-key": api_key,
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+        },
+    )
+    try:
+        result = http_json(req)
+    except RuntimeError as exc:
+        log.error("order %s gagal permanen: %s", order_id, exc)
+        return None
+    log.info("order %s OK: %s %s x%d @ ~%.2f", order_id, side.upper(), symbol, qty, ref_price)
+    return result
+
+
+def size_position(equity_usdc: float, price: float) -> int:
+    """Jumlah unit: fraksi tetap equity dibagi harga (dibulatkan ke bawah)."""
+    if price <= 0:
         return 0
-    fast = ema(closes[-30:], 9)
-    slow = ema(closes[-30:], 26)
-    drift = (closes[-1] - closes[-16]) / closes[-16] if len(closes) >= 16 else 0.0
-    if fast > slow and drift > -0.0005:
+    return int((POSITION_FRACTION * equity_usdc) / price)
+
+
+# --------------------------------------------------------------------------
+# Siklus utama
+# --------------------------------------------------------------------------
+
+
+def equity_usdc() -> float:
+    try:
+        return float(os.environ.get("PREDICTED_EQUITY", DEFAULT_EQUITY_USDC))
+    except ValueError:
+        return DEFAULT_EQUITY_USDC
+
+
+def run_cycle(api_key: str, state: BotState) -> None:
+    """Satu siklus: evaluasi semua simbol dan sinkronkan posisi."""
+    for symbol in SYMBOLS:
+        try:
+            closes = fetch_closes(symbol)
+        except Exception as exc:  # noqa: BLE001 — loop harus tetap hidup
+            log.error("%s: gagal ambil data: %s", symbol, exc)
+            continue
+        if not closes:
+            log.warning("%s: tidak ada data close", symbol)
+            continue
+
+        price = closes[-1]
+        sig = signal(closes)
+        current = state.positions.get(symbol, {}).get("side", "flat")
+
+        if sig == "long" and current != "long":
+            qty = size_position(equity_usdc(), price)
+            if place_order(api_key, state, symbol, "buy", qty, price) is not None:
+                state.positions[symbol] = {
+                    "side": "long", "qty": qty, "entry_price": price,
+                    "ts": int(time.time()),
+                }
+                state.save()
+        elif sig == "flat" and current == "long":
+            qty = state.positions[symbol].get("qty", 0)
+            if place_order(api_key, state, symbol, "sell", qty, price) is not None:
+                state.positions[symbol] = {
+                    "side": "flat", "qty": 0, "exit_price": price,
+                    "ts": int(time.time()),
+                }
+                state.save()
+
+
+def run_live() -> int:
+    api_key = os.environ.get("PREDICTED_API_KEY", "")
+    if not api_key:
+        log.error("PREDICTED_API_KEY tidak diset — keluar")
         return 1
-    if fast < slow and drift < 0.0005:
-        return -1
-    return 0
-
-
-class Book:
-    def __init__(self) -> None:
-        self.seq = 0
-
-    def next_id(self) -> str:
-        self.seq += 1
-        return f"mf1.{COMMIT8}.{self.seq}"
-
-    def positions(self) -> dict[str, dict]:
-        doc = api("/v1/positions")
-        out = {}
-        for item in doc.get("items", []):
-            out[str(item["symbol"])] = {
-                "qty": float(item.get("qty") or 0.0),
-                "mark": float(item["mark_price"]) if item.get("mark_price") is not None else None,
-            }
-        return out
-
-    def equity(self) -> float:
-        return float(api("/v1/account").get("equity") or 0.0)
-
-    def order(self, symbol: str, side: str, qty: str | None = None, notional: str | None = None) -> None:
-        payload: dict = {
-            "client_order_id": self.next_id(),
-            "symbol": symbol,
-            "asset_class": ASSET_CLASS,
-            "side": side,
-            "type": "market",
-            "time_in_force": TIME_IN_FORCE,
-        }
-        if notional is not None:
-            payload["notional"] = notional
-        if qty is not None:
-            payload["qty"] = qty
-        accepted = api("/v1/orders", payload)
-        order = accepted.get("order", {})
-        log(f"{side} {symbol} {notional or qty} id={payload['client_order_id']} status={order.get('status')}")
-
-    def cycle(self) -> None:
-        equity = self.equity()
-        if equity <= 0:
-            log("no equity yet")
-            return
-        self.cycles = getattr(self, "cycles", 0) + 1
-        if self.cycles % 15 == 1 and self.cycles > 1:
-            for symbol in SYMBOLS:
-                symbol = symbol.strip()
-                if symbol:
-                    try:
-                        self.order(symbol, "buy", notional="50.00")
-                    except Exception as exc:
-                        log(f"churn {symbol} error: {exc}")
-        positions = self.positions()
-        target_each = equity * EQUITY_FRAC
-        for symbol in SYMBOLS:
-            symbol = symbol.strip()
-            if not symbol:
-                continue
-            try:
-                closes = yahoo_closes(symbol)
-            except Exception as exc:
-                log(f"{symbol} feed error: {exc}")
-                continue
-            sig = signal(closes)
-            price = closes[-1]
-            pos = positions.get(symbol, {"qty": 0.0, "mark": None})
-            mark = pos["mark"] or price
-            current = pos["qty"] * mark
-            if sig > 0:
-                target = target_each
-            else:
-                target = 0.0
-            delta = target - current
-            if abs(delta) < max(MIN_TRADE_USD, equity * REBALANCE_FRAC):
-                continue
-            if delta > 0:
-                self.order(symbol, "buy", notional=f"{delta:.2f}")
-            else:
-                sell_qty = min(pos["qty"], -delta / price)
-                if sell_qty * price < 1.0:
-                    continue
-                self.order(symbol, "sell", qty=f"{sell_qty:.6f}")
-
-
-def main() -> int:
-    if not API_KEY or not COMMIT8_RE.match(COMMIT8):
-        log("set CT_API_KEY and RACE_COMMIT8 (8 hex)")
-        return 1
-    book = Book()
-    log(f"bot up: symbols={SYMBOLS} poll={POLL_SEC}s commit8={COMMIT8}")
+    log.info("mulai live: symbols=%s ema=%d/%d poll=%ds equity=%.2f USDC",
+             ",".join(SYMBOLS), EMA_FAST, EMA_SLOW, POLL_INTERVAL_S, equity_usdc())
+    state = BotState()
     while True:
         try:
-            book.cycle()
-        except Exception as exc:
-            log(f"cycle error: {exc}")
-        time.sleep(POLL_SEC)
+            run_cycle(api_key, state)
+        except KeyboardInterrupt:
+            log.info("interrupt, state disimpan")
+            state.save()
+            return 0
+        except Exception as exc:  # noqa: BLE001 — jangan mati karena satu siklus
+            log.error("siklus error: %s", exc)
+        time.sleep(POLL_INTERVAL_S)
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+# --------------------------------------------------------------------------
+# Selftest (dipanggil dari main.py)
+# --------------------------------------------------------------------------
+
+
+def selftest() -> int:
+    problems: list[str] = []
+
+    # import & config
+    for name, val in [("SYMBOLS", SYMBOLS), ("EMA_FAST", EMA_FAST),
+                      ("EMA_SLOW", EMA_SLOW), ("ORDER_ENDPOINT", ORDER_ENDPOINT)]:
+        if not val:
+            problems.append(f"config {name} kosong")
+    if EMA_FAST >= EMA_SLOW:
+        problems.append("EMA_FAST harus < EMA_SLOW")
+
+    # env
+    if os.environ.get("PREDICTED_API_KEY"):
+        log.info("env PREDICTED_API_KEY: ada")
+    else:
+        log.warning("env PREDICTED_API_KEY: KOSONG (live butuh key; selftest tetap OK)")
+
+    # sanity indikator
+    sample = [float(i) for i in range(1, 60)]
+    if ema(sample, EMA_FAST) is None or ema(sample, EMA_SLOW) is None:
+        problems.append("ema() gagal pada data contoh")
+    if signal(sample) != "long":
+        problems.append("signal() harus 'long' pada seri naik")
+
+    if problems:
+        for p in problems:
+            log.error("selftest: %s", p)
+        return 1
+    log.info("config OK, indikator OK")
+    return 0

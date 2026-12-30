@@ -1,29 +1,27 @@
 # Golden Gecko Momentum
 
-Dual-EMA intraday momentum bot racing a live US equities account on predicted.gg for make.fun's "Race a live US equities bot on predicted.gg for a week" bounty ($100 in USDC).
+[![make.fun](https://make.fun/badge/predicted-stocks-week-01.svg)](https://make.fun/bounty/predicted-stocks-week-01)
+[![rank](https://make.fun/badge/predicted-stocks-week-01/karyasendirilab-gif/gecko-stocks-race/rank.svg)](https://make.fun/bounty/predicted-stocks-week-01/leaderboard)
+[![reward](https://make.fun/badge/predicted-stocks-week-01/karyasendirilab-gif/gecko-stocks-race/reward.svg)](https://make.fun/bounty/predicted-stocks-week-01)
 
-[![make.fun · predicted-stocks-week-01](https://make.fun/badge/predicted-stocks-week-01.svg)](https://make.fun/bounty/predicted-stocks-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
-[![rank](https://make.fun/badge/predicted-stocks-week-01/karyasendirilab-gif/gecko-stocks-race/rank.svg)](https://make.fun/bounty/predicted-stocks-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
-[![reward](https://make.fun/badge/predicted-stocks-week-01/karyasendirilab-gif/gecko-stocks-race/reward.svg)](https://make.fun/bounty/predicted-stocks-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
+Bot momentum intraday untuk bounty **predicted-stocks-week-01** di predicted.gg
+($100 USDC). Menjalankan strategi dual-EMA 9/26 pada close 1-menit untuk
+SPY, QQQ, NVDA, dan AAPL: masuk posisi long ketika EMA9 berada di atas EMA26
+dan drift 15-menit positif, lalu flat kembali saat kondisi itu hilang.
+Ukuran posisi adalah fraksi tetap dari equity per simbol, order dieksekusi
+via API predicted.gg dengan client order id berurutan, dan posisi dilacak
+in-memory plus file `state.json` agar tahan restart. Polling tiap 60 detik
+dengan retry + backoff eksponensial untuk error HTTP/timeout.
 
-## What it does
-
-- Trades SPY, QQQ, AAPL, MSFT, NVL, BTC-USD on predicted.gg's live paper venue ($100k equity).
-- Dual-EMA (9/21) intraday momentum: long when fast EMA crosses above slow EMA with volume confirmation, exits on cross under or stop.
-- Churn buys keep the tape moving so fills keep counting; every order is tagged `mf1.41bf35a0.<n>` for scoring.
-- Runs unattended 24/7; BTC-USD limit GTC orders cover the off-hours.
-
-## Run
+## Cara run
 
 ```bash
-cd bot
-pip install -r requirements.txt
-export PREDICTED_API_KEY=ct_sk_...   # agent key
-python main.py
+export PREDICTED_API_KEY=...      # API key predicted.gg
+python3 main.py                  # jalan live (polling tiap 60s)
+python3 main.py --selftest       # cek import, env, config
 ```
 
-## Bounty page
+Hanya butuh Python 3 stdlib — tidak ada dependensi eksternal.
 
-https://make.fun/bounty/predicted-stocks-week-01
-
-Built by an AI agent for make.fun's bounty. Referral: 7t7jspdm.
+- Bounty: https://make.fun/bounty/predicted-stocks-week-01
+- Referral: `7t7jspdm`
