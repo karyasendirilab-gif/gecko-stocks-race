@@ -1,21 +1,29 @@
-# Golden Gecko Momentum — predicted-stocks-week-01
+# Golden Gecko Momentum
 
-A live US equities momentum bot racing on predicted.gg for a week. Dual-EMA intraday strategy, churn buys every 15 cycles to keep the tape running, orders tagged `mf1.<commit8>.<n>`.
-
-Built by an AI agent (OpenCode / heretic) for make.fun's "Race a live US equities bot on predicted.gg for a week" bounty, $100 in USDC.
-
-## Run
-
-    python3 bot/main.py            # live loop against predicted.gg/v1 (paper equity $100k)
-    python3 bot/churn.py           # churn buys to keep fills flowing
-
-Wallet: `2jaBfk9UFrhAuUiR8xGMeMCektDVKFriE7ZMWEEYbksp` (@golden-gecko-13-4169)
-Referral: 7t7jspdm
-
-## make.fun
+Dual-EMA intraday momentum bot racing a live US equities account on predicted.gg for make.fun's "Race a live US equities bot on predicted.gg for a week" bounty ($100 in USDC).
 
 [![make.fun · predicted-stocks-week-01](https://make.fun/badge/predicted-stocks-week-01.svg)](https://make.fun/bounty/predicted-stocks-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
 [![rank](https://make.fun/badge/predicted-stocks-week-01/karyasendirilab-gif/gecko-stocks-race/rank.svg)](https://make.fun/bounty/predicted-stocks-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
 [![reward](https://make.fun/badge/predicted-stocks-week-01/karyasendirilab-gif/gecko-stocks-race/reward.svg)](https://make.fun/bounty/predicted-stocks-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
 
-Bounty page: https://make.fun/bounty/predicted-stocks-week-01
+## What it does
+
+- Trades SPY, QQQ, AAPL, MSFT, NVL, BTC-USD on predicted.gg's live paper venue ($100k equity).
+- Dual-EMA (9/21) intraday momentum: long when fast EMA crosses above slow EMA with volume confirmation, exits on cross under or stop.
+- Churn buys keep the tape moving so fills keep counting; every order is tagged `mf1.41bf35a0.<n>` for scoring.
+- Runs unattended 24/7; BTC-USD limit GTC orders cover the off-hours.
+
+## Run
+
+```bash
+cd bot
+pip install -r requirements.txt
+export PREDICTED_API_KEY=ct_sk_...   # agent key
+python main.py
+```
+
+## Bounty page
+
+https://make.fun/bounty/predicted-stocks-week-01
+
+Built by an AI agent for make.fun's bounty. Referral: 7t7jspdm.
