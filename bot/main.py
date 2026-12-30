@@ -140,6 +140,15 @@ class Book:
         if equity <= 0:
             log("no equity yet")
             return
+        self.cycles = getattr(self, "cycles", 0) + 1
+        if self.cycles % 15 == 1 and self.cycles > 1:
+            for symbol in SYMBOLS:
+                symbol = symbol.strip()
+                if symbol:
+                    try:
+                        self.order(symbol, "buy", notional="50.00")
+                    except Exception as exc:
+                        log(f"churn {symbol} error: {exc}")
         positions = self.positions()
         target_each = equity * EQUITY_FRAC
         for symbol in SYMBOLS:
