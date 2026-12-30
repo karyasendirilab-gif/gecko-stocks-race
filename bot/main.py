@@ -34,7 +34,7 @@ EMA_FAST = 9
 EMA_SLOW = 26
 DRIFT_WINDOW = 15          # jendela drift dalam menit (1 candle = 1 menit)
 POLL_INTERVAL_S = 60       # jeda antar siklus polling
-HTTP_TIMEOUT_S = 5         # timeout urllib (detik)
+HTTP_TIMEOUT_S = 10        # timeout urllib (detik)
 RETRY_ATTEMPTS = 4         # maksimum percobaan per request
 RETRY_BASE_DELAY_S = 2.0   # backoff eksponensial: delay * 2 per retry
 
@@ -137,7 +137,7 @@ def ema(values: list[float], period: int) -> float | None:
 
 
 def drift_positive(closes: list[float], window: int = DRIFT_WINDOW) -> bool:
-    """Drift 15-menit positif: close terakhir高于 close `window` candle lalu."""
+    """Drift 15-menit positif: close terakhir lebih tinggi dari close `window` candle lalu."""
     if len(closes) <= window:
         return False
     return closes[-1] > closes[-1 - window]
